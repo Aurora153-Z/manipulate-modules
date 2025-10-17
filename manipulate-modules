@@ -1,0 +1,185 @@
+import serial
+import time
+import datetime
+import struct
+
+#串口配置
+PORT = 'COM9'#串口端口
+BAUDRATE = 9600#波特率
+OUTPUT_FILE = "three_modules_data.txt"#保存数据的文件名
+
+COMMANDS = {
+    "module1": "03 03 00 01 00 05 D5 EB",#03读取命令
+    "module2": "04 03 00 01 00 05 D4 5C",#04读取命令
+    "module3": "05 03 00 01 00 05 D5 8D",#05读取命令
+}
+
+def parse_module_data(response_hex):
+    try:
+        #移除空格并检查数据长度
+        clean_hex = response_hex.replace(' ', '')
+        if len(clean_hex) < 20:#至少需要10个字节
+            print(f"警告: 响应数据太短 ({clean_hex})")
+            return None, None, None
+
+        conc_hex = clean_hex[6:14]#浓度
+        temp_hex = clean_hex[14:18]#温度
+        press_hex = clean_hex[18:22]#压力
+        concentration = int(conc_hex, 16) / 100.0#浓度需要除以100
+        temperature = int(temp_hex, 16) / 100.0#温度除以100
+        pressure = int(press_hex, 16) / 100.0#压力除以100
+        return concentration, temperature, pressure
+
+    except Exception as e:
+        print(f"数据解析错误: {e}")
+        return None, None, None
+
+
+def main():
+    #获取运行设置
+    send_interval = float(input("请输入发送指令的时间间隔(秒): "))
+    run_time = float(input("请输入程序运行的总时间(秒): "))
+    print(f"\n设置完成: 每 {send_interval} 秒发送一次，总共运行 {run_time} 秒\n")
+
+    #准备命令字节
+    command_bytes = {}
+    for module, cmd in COMMANDS.items():
+        command_bytes[module] = bytes.fromhex(cmd.replace(' ', ''))
+
+    try:
+        #打开串口连接
+        with serial.Serial(port=PORT, baudrate=BAUDRATE, timeout=1) as ser:
+            print("串口连接成功！")
+            start_time = time.time()
+            data_count = 0
+            #打开文件准备写入
+            with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+                #写入表头
+                f.write(
+                    "时间戳,模组1浓度(%),模组2浓度(%),模组3浓度(%),模组1温度(°C),模组2温度(°C),模组3温度(°C),模组1压力(kPa),模组2压力(kPa),模组3压力(kPa)\n")
+
+                #主循环
+                while time.time() - start_time < run_time:
+                    #存储当前时间周期的所有数据
+                    current_time = datetime.datetime.now()
+                    timestamp = current_time.strftime('%Y-%m-%d %H:%M:%S')
+                    module_data = {}
+                    #依次读取三个模组的数据
+                    for module_name, cmd_bytes in command_bytes.items():
+                        #发送命令
+                        ser.write(cmd_bytes)
+                        time.sleep(0.05)#短暂等待确保数据返回
+                        #读取响应
+                        response = ser.read_all()
+                        if response:
+                            #转换为十六进制字符串
+                            hex_response = ' '.join(f"{b:02X}" for b in response)
+                            #解析数据
+                            conc, temp, press = parse_module_data(hex_response)
+
+                            if conc is not None:
+                                module_data[module_name] = {
+                                    'concentration': conc,
+                                    'temperature': temp,
+                                    'pressure': press
+                                }
+                            else:
+                                print(f"[{timestamp}] {module_name}: 数据解析失败")
+                                module_data[module_name] = {
+                                    'concentration': 0.0,
+                                    'temperature': 0.0,
+                                    'pressure': 0.0
+                                }
+                        else:
+                            print(f"[{timestamp}] {module_name}: 无响应")
+                            module_data[module_name] = {
+                                'concentration': 0.0,
+                                'temperature': 0.0,
+                                'pressure': 0.0
+                            }
+                    concentrations = []#浓度一行输出
+                    temperatures = []#温度一行输出
+                    pressures = []#压力一行输出
+
+                    for i in range(1, 4):
+                        module_name = f"module{i}"
+                        if module_name in module_data:
+                            data = module_data[module_name]
+                            concentrations.append(f"{data['concentration']:.2f}%")
+                            temperatures.append(f"{data['temperature']:.2f}°C")
+                            pressures.append(f"{data['pressure']:.2f}kPa")
+                        else:
+                            concentrations.append("0.00%")
+                            temperatures.append("0.00°C")
+                            pressures.append("0.00kPa")
+                    print(
+                        f"[{timestamp}] 浓度: {', '.join(concentrations)} | 温度: {', '.join(temperatures)} | 压力: {', '.join(pressures)}")
+
+                    #写入数据到文件
+                    if module_data:
+                        f.write(f"{timestamp},")
+
+                        #浓度
+                        for i in range(1, 4):
+                            module_name = f"module{i}"
+                            if module_name in module_data:
+                                data = module_data[module_name]
+                                f.write(f"{data['concentration']:.2f}")
+                            else:
+                                f.write("0.00")
+
+                            if i < 3:
+                                f.write(",")
+
+                        f.write(",")#浓度和温度之间的分隔
+
+                        #温度
+                        for i in range(1, 4):
+                            module_name = f"module{i}"
+                            if module_name in module_data:
+                                data = module_data[module_name]
+                                f.write(f"{data['temperature']:.2f}")
+                            else:
+                                f.write("0.00")
+
+                            if i < 3:
+                                f.write(",")
+
+                        f.write(",")#温度和压力之间的分隔
+
+                        #压力
+                        for i in range(1, 4):
+                            module_name = f"module{i}"
+                            if module_name in module_data:
+                                data = module_data[module_name]
+                                f.write(f"{data['pressure']:.2f}")
+                            else:
+                                f.write("0.00")
+
+                            if i < 3:
+                                f.write(",")
+
+                        f.write("\n")#换行
+                        f.flush()#确保数据立即写入文件
+
+                        data_count += 1
+
+                    #计算剩余时间并等待
+                    elapsed = time.time() - start_time
+                    remaining_time = run_time - elapsed
+                    if remaining_time > send_interval:
+                        time.sleep(send_interval)
+                    elif remaining_time > 0:
+                        time.sleep(remaining_time)
+
+    except serial.SerialException as e:
+        print(f"串口错误: {e}")
+    except Exception as e:
+        print(f"发生错误: {e}")
+    finally:
+        print("\n程序运行结束")
+        print(f"总共收集到 {data_count} 组数据")
+        print(f"数据已保存到: {OUTPUT_FILE}")
+
+if __name__ == "__main__":
+    main()
